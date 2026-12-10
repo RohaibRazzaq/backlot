@@ -19412,3 +19412,131 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected_status"),
+    [
+        ("", 200),
+        ("?expand=container", 200),
+        ("/label", 200),
+        ("/child/comment", 200),
+        ("/child/attachment", 200),
+        ("/child/page", 400),
+    ],
+)
+def test_confluence_comment_content_and_subroutes(tmp_path, suffix, expected_status):
+    """Comments are served at content/{id} with 'Re: <page title>', default expands,
+    and valid Confluence comment subroute responses."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "confluence",
+                "doc_id": "p",
+                "space": "eng",
+                "title": "probe",
+                "content": "Page body",
+                "author_email": "ava@acme.com",
+                "visibility": "public",
+                "comments": [{"content": "First comment", "author_email": "ava@acme.com"}],
+            }
+        ],
+    )
+    pid = served_id("confluence", "p")
+    with client_for(settings, reload=True) as c:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        child_list = c.get(
+            f"/atlassian/wiki/rest/api/content/{pid}/child/comment", headers=headers
+        ).json()
+        assert child_list["results"][0]["title"] == "Re: probe"
+        cid = child_list["results"][0]["id"]
+
+        r = c.get(f"/atlassian/wiki/rest/api/content/{cid}{suffix}", headers=headers)
+        assert r.status_code == expected_status
+        body = r.json()
+        if suffix == "":
+            assert body["id"] == cid
+            assert body["type"] == "comment"
+            assert body["title"] == "Re: probe"
+            assert {"space", "history", "version"}.issubset(body)
+            assert "container" not in body
+        elif suffix == "?expand=container":
+            assert body["title"] == "Re: probe"
+            assert body["container"]["id"] == str(pid)
+            assert body["container"]["type"] == "page"
+            assert body["container"]["title"] == "probe"
+            assert "space" not in body
+            assert "history" not in body
+            assert "version" not in body
+        elif suffix == "/label":
+            assert body["results"] == []
+            assert body["limit"] == 200
+            assert body["size"] == 0
+        elif suffix == "/child/comment":
+            assert body["results"] == []
+            assert body["limit"] == 25
+            assert body["size"] == 0
+        elif suffix == "/child/attachment":
+            assert body["results"] == []
+            assert body["limit"] == 50
+            assert body["size"] == 0
+        elif suffix == "/child/page":
+            assert body["statusCode"] == 400
+            assert (
+                body["message"]
+                == "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+                "Cannot find children of type page for parent type comment"
+            )
+
+
+def test_confluence_comment_content_respects_page_acl(tmp_path):
+    """Comment content endpoints return 404 to callers without visibility to the parent page."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "confluence",
+                "doc_id": "c-open",
+                "space": "eng",
+                "title": "Public",
+                "content": "Open body",
+                "author_email": "bob@acme.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "c-shut",
+                "space": "secrets",
+                "title": "Private",
+                "content": "Secret body",
+                "author_email": "ava@acme.com",
+                "visibility": "private",
+                "comments": [{"content": "Secret note", "author_email": "ava@acme.com"}],
+            },
+        ],
+    )
+    pid = served_id("confluence", "c-shut")
+    with client_for(settings, reload=True) as c:
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin_headers = {"Authorization": f"Bearer {written['admin_token']}"}
+        bob_headers = {"Authorization": f"Bearer {tok(written, 'bob@acme.com')}"}
+        cid = c.get(
+            f"/atlassian/wiki/rest/api/content/{pid}/child/comment", headers=admin_headers
+        ).json()["results"][0]["id"]
+
+        for suffix, admin_status in (
+            ("", 200),
+            ("?expand=container", 200),
+            ("/label", 200),
+            ("/child/comment", 200),
+            ("/child/attachment", 200),
+            ("/child/page", 400),
+        ):
+            r_admin = c.get(
+                f"/atlassian/wiki/rest/api/content/{cid}{suffix}", headers=admin_headers
+            )
+            assert r_admin.status_code == admin_status
+
+            r_bob = c.get(f"/atlassian/wiki/rest/api/content/{cid}{suffix}", headers=bob_headers)
+            assert r_bob.status_code == 404

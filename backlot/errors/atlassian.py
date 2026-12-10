@@ -905,6 +905,16 @@ def status_beside_a_version(status: str) -> AtlassianError:
     )
 
 
+def cannot_find_children_of_type(child_type: str, parent_type: str) -> AtlassianError:
+    """Confluence's 400 when a child listing asks for a child type incompatible with the parent,
+    measured on Confluence Cloud on 2026-10-23 (`content/{comment}/child/page`)."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        f"Cannot find children of type {child_type} for parent type {parent_type}",
+    )
+
+
 def content_id_not_convertible(value: str) -> AtlassianError:
     """Spring's 400 for a `content/{id}` path variable Confluence's `ContentId` cannot parse, the
     value named as the path decodes it.

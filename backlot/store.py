@@ -4562,6 +4562,27 @@ def confluence_by_id(conn, page_id, visible_ids=None) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def confluence_comment_by_id(
+    conn, served_id, visible_ids=None
+) -> tuple[sqlite3.Row, sqlite3.Row] | None:
+    """Resolve a SERVED Confluence comment id back to ``(comment_row, page_row)``.
+
+    Scoped on the parent page's ACL so a comment on a hidden page returns ``None``.
+    """
+    from backlot import synth
+
+    join = "" if visible_ids is None else " JOIN confluence_pages p ON p.id = c.page_id"
+    clause, cparams = _acl_clause("confluence", "p", visible_ids)
+    rows = conn.execute(f"SELECT c.* FROM confluence_comments c{join} WHERE 1=1{clause}", cparams)
+    target = str(served_id)
+    for row in rows:
+        if str(synth.atlassian_comment_id(row["id"])) == target:
+            page = confluence_by_id(conn, row["page_id"], visible_ids=visible_ids)
+            if page is not None:
+                return row, page
+    return None
+
+
 def notion_by_id(conn, page_id, visible_ids=None) -> sqlite3.Row | None:
     """One page or database by the id the API reports -- a dashed lowercase UUID. The caller
     canonicalizes a dashless or mixed-case spelling to that same form before calling (see

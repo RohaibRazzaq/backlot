@@ -4803,9 +4803,15 @@ async def confluence_content_get(content_id: str, request: Request):
         raise errors_atlassian.status_beside_a_version(unfetched[0])
     ids = auth.visible_ids(request, caller)
     row = store.confluence_by_id(conn, content_id, visible_ids=ids)
-    if row is None or attachment:
+    comment_hit = (
+        None
+        if (row is not None or attachment)
+        else store.confluence_comment_by_id(conn, content_id, visible_ids=ids)
+    )
+    if (row is None and comment_hit is None) or attachment:
         raise errors_atlassian.content_not_found("content", content_id, attachment=attachment)
-    if version is not None and version > _confluence_version(row):
+    max_version = _confluence_version(row) if row is not None else 1
+    if version is not None and version > max_version:
         raise errors_atlassian.content_not_found("content", content_id)
     if version is None and statuses and "current" not in statuses:
         if statuses == ["draft"]:
@@ -4814,10 +4820,13 @@ async def confluence_content_get(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("content", content_id, status=named)
     # With no `expand` sent, or an empty one, real expands `space`, `history` and `version` and
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
-    # exactly what it names (:func:`_confluence_page`).
+    # exactly what it names (:func:`_confluence_page` and :func:`_confluence_comment_single`).
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
+    if comment_hit is not None:
+        comment_row, page_row = comment_hit
+        return _confluence_comment_single(conn, request, comment_row, page_row, expand)
     return _confluence_page(conn, request, row, expand, single=True)
 
 
@@ -4834,6 +4843,8 @@ async def confluence_child_pages(content_id: str, request: Request):
     limit, start = _confluence_page_params(request)
     ids = auth.visible_ids(request, caller)
     if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+        if store.confluence_comment_by_id(conn, content_id, visible_ids=ids) is not None:
+            raise errors_atlassian.cannot_find_children_of_type("page", "comment")
         raise errors_atlassian.content_not_found("child/page", content_id)
     _refuse_a_start_past_java_int(limit, start)
     expand = _str_param(request, "expand", "") or ""
@@ -4856,7 +4867,13 @@ async def confluence_child_pages(content_id: str, request: Request):
     }
 
 
-def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+def _confluence_comment_title(page_row) -> str:
+    """Real Confluence titles every comment `Re: <page title>`, measured on Confluence Cloud on
+    2026-10-23 across both `child/comment` and `content/{comment}`."""
+    return f"Re: {page_row['title']}"
+
+
+def _confluence_comment(request: Request, page_row, comment) -> dict:
     ts = (
         comment["created_ts"]
         if comment["created_ts"] is not None
@@ -4869,7 +4886,7 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
         "type": "comment",
         **_confluence_content_aris(cid, "comment"),
         "status": "current",
-        "title": f"Re: {content_id}",
+        "title": _confluence_comment_title(page_row),
         "body": {
             "storage": {"value": _storage(comment["body"]), "representation": "storage"},
             "view": {"value": _view(comment["body"]), "representation": "view"},
@@ -4882,8 +4899,150 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
             "message": "",
         },
         "extensions": {"location": "footer"},
-        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+        "_links": {"webui": f"/spaces/x/pages/{page_row['id']}?focusedCommentId={cid}"},
     }
+
+
+def _confluence_comment_single(conn, request: Request, comment, page_row, expand: str) -> dict:
+    """Single-content representation served at `GET /wiki/rest/api/content/{comment_id}`.
+
+    Measured on Confluence Cloud on 2026-10-23: returns `type: "comment"`, the parent page's
+    `Re: <page title>` title, `space`, `history` and `version` expanded when `expand` is absent,
+    exact requested expands otherwise, and `expand=container` answering the parent page.
+    """
+    ts = (
+        comment["created_ts"]
+        if comment["created_ts"] is not None
+        else synth.epoch(str(comment["id"]))
+    )
+    author = comment["author_email"] or "unknown"
+    cid = synth.atlassian_comment_id(comment["id"])
+    key = synth.confluence_space_key(page_row["space"])
+    site = _site(request)
+
+    wanted: dict[str, set[str]] = {}
+    for term in (expand or "").split(","):
+        head, _, sub = term.partition(".")
+        if head:
+            wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+
+    space_obj = {
+        "id": synth.github_user_id(page_row["space"]),
+        "key": key,
+        "name": page_row["space"],
+        "type": "global",
+        "_links": {"webui": f"/spaces/{key}"},
+    }
+    out: dict = {
+        "id": cid,
+        "type": "comment",
+        **_confluence_content_aris(cid, "comment"),
+        "status": "current",
+        "title": _confluence_comment_title(page_row),
+    }
+    if "space" in wanted:
+        out["space"] = space_obj
+    if "container" in wanted:
+        out["container"] = _confluence_page(conn, request, page_row, "")
+    if "history" in wanted:
+        history: dict = {}
+        if "lastUpdated" in wanted["history"]:
+            history["lastUpdated"] = {
+                "when": synth.rfc3339_millis(ts),
+                "by": _conf_user(author, site),
+                "number": 1,
+            }
+        history["latest"] = True
+        history["createdBy"] = _conf_user(author, site)
+        history["createdDate"] = synth.rfc3339_millis(ts)
+        history["_expandable"] = {
+            name: ""
+            for name in (
+                "lastUpdated",
+                "previousVersion",
+                "lastOwnedBy",
+                "contributors",
+                "nextVersion",
+                "ownedBy",
+            )
+            if name not in wanted["history"]
+        }
+        history["_links"] = {"self": f"{site}/wiki/rest/api/content/{cid}/history"}
+        out["history"] = history
+    if "version" in wanted:
+        out["version"] = {
+            "number": 1,
+            "when": synth.rfc3339_millis(ts),
+            "friendlyWhen": synth.utc_datetime(ts).strftime("%b %d, %Y"),
+            "by": _conf_user(author, site),
+            "minorEdit": False,
+            "message": "",
+            "contentTypeModified": False,
+            "_expandable": {"collaborators": "", "content": f"/rest/api/content/{cid}"},
+            "_links": {"self": f"{site}/wiki/rest/api/content/{cid}/version/1"},
+        }
+    if "body" in wanted:
+        import json as _json
+
+        body_writers = {
+            "storage": lambda: _storage(comment["body"]),
+            "view": lambda: _view(comment["body"]),
+            "export_view": lambda: _export_view(comment["body"]),
+            "atlas_doc_format": lambda: _json.dumps(_adf(comment["body"])),
+        }
+        body: dict = {}
+        for name, writer in body_writers.items():
+            if name in wanted["body"]:
+                rep = {
+                    "value": writer(),
+                    "representation": name,
+                    "_expandable": {
+                        "webresource": "",
+                        "embeddedContent": "",
+                        "mediaToken": "",
+                        "content": f"/rest/api/content/{cid}",
+                    },
+                }
+                if name == "storage":
+                    rep["embeddedContent"] = []
+                    rep["_expandable"] = {"content": f"/rest/api/content/{cid}"}
+                body[name] = rep
+        body["_expandable"] = {name: "" for name in body_writers if name not in body}
+        out["body"] = body
+    out["extensions"] = {"location": "footer"}
+    expandable_links = {
+        "container": f"/rest/api/content/{page_row['id']}",
+        "children": f"/rest/api/content/{cid}/child",
+        "restrictions": f"/rest/api/content/{cid}/restriction/byOperation",
+        "history": f"/rest/api/content/{cid}/history",
+        "descendants": f"/rest/api/content/{cid}/descendant",
+        "space": f"/rest/api/space/{key}",
+    }
+    expandable_names = (
+        "childTypes",
+        "container",
+        "metadata",
+        "operations",
+        "children",
+        "restrictions",
+        "history",
+        "ancestors",
+        "body",
+        "version",
+        "descendants",
+        "space",
+    )
+    out["_expandable"] = {
+        name: expandable_links.get(name, "") for name in expandable_names if name not in out
+    }
+    out["_links"] = {
+        "webui": f"/spaces/{key}/pages/{page_row['id']}?focusedCommentId={cid}",
+        "self": f"{site}/wiki/rest/api/content/{cid}",
+        "collection": "/rest/api/content",
+        "base": f"{site}/wiki",
+        "context": "/wiki",
+    }
+    return out
 
 
 @router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
@@ -4894,11 +5053,28 @@ async def confluence_comments(content_id: str, request: Request):
     content_id, _ = _content_id(content_id)
     limit, start = _confluence_page_params(request, cap=1000)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
-        raise errors_atlassian.content_not_found("child/comment", content_id)
+    page_row = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if page_row is None:
+        if store.confluence_comment_by_id(conn, content_id, visible_ids=ids) is None:
+            raise errors_atlassian.content_not_found("child/comment", content_id)
+        _refuse_a_start_past_java_int(limit, start)
+        return {
+            "results": [],
+            "start": start,
+            "limit": limit,
+            "size": 0,
+            "_links": _confluence_envelope(
+                request,
+                f"/rest/api/content/{_linked_id(requested_id)}/child/comment",
+                start=start,
+                limit=limit,
+                size=0,
+                total=0,
+            ),
+        }
     _refuse_a_start_past_java_int(limit, start)
     comments = store.doc_comments(conn, "confluence", content_id)
-    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
+    results = [_confluence_comment(request, page_row, c) for c in comments[start : start + limit]]
     return {
         "results": results,
         "start": start,
@@ -4917,8 +5093,9 @@ async def confluence_comments(content_id: str, request: Request):
 
 @router.get("/wiki/rest/api/content/{content_id}/child/attachment", openapi_extra=_P_CONTENT_CHILD)
 async def confluence_attachments(content_id: str, request: Request):
-    """A page's attachments, which is the empty page for every page: a corpus record states no
-    attachment, and this is the page real answers for a page holding none.
+    """A page's or comment's attachments, which is the empty page: a corpus record states no
+    attachment, and this is the page real answers for content holding none (measured on Confluence
+    Cloud on 2026-10-23 for comments as well).
     """
     conn = auth.conn(request)
     caller = _confluence_caller(request)
@@ -4928,7 +5105,8 @@ async def confluence_attachments(content_id: str, request: Request):
     _refuse_a_start_past_java_int(limit, start)
     ids = auth.visible_ids(request, caller)
     if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
-        raise errors_atlassian.content_not_found("child/attachment", content_id)
+        if store.confluence_comment_by_id(conn, content_id, visible_ids=ids) is None:
+            raise errors_atlassian.content_not_found("child/attachment", content_id)
     return {
         "results": [],
         "start": start,
@@ -4982,10 +5160,15 @@ async def confluence_labels(content_id: str, request: Request):
     _refuse_a_malformed_escape(request)
     ids = auth.visible_ids(request, caller)
     row = store.get_document(conn, "confluence", content_id, visible_ids=ids)
-    if row is None or attachment:
+    comment_hit = (
+        None
+        if (row is not None or attachment)
+        else store.confluence_comment_by_id(conn, content_id, visible_ids=ids)
+    )
+    if (row is None and comment_hit is None) or attachment:
         raise errors_atlassian.content_not_found("label", content_id, attachment=attachment)
     limit, start = _confluence_page_params(request, default=200, cap=200, refuse_zero=True)
-    labels = store.jcol(row, "labels")
+    labels = store.jcol(row, "labels") if row is not None else []
     results = [
         {"prefix": "global", "name": lbl, "id": str(synth.confluence_id(lbl)), "label": lbl}
         for lbl in labels[start : start + limit]
@@ -5477,7 +5660,7 @@ def _confluence_page(
         if "comment" in named:
             comments = store.doc_comments(conn, "confluence", cid)[:25]
             out["comment"] = listing(
-                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+                [_confluence_comment(request, row, c) for c in comments], f"{route}/comment"
             )
         if "page" in named and kids is not None:
             row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
